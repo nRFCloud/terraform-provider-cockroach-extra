@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/hashicorp/terraform-plugin-framework-validators/resourcevalidator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
@@ -15,6 +18,7 @@ import (
 )
 
 var _ resource.Resource = &SqlUserResource{}
+var _ resource.ResourceWithConfigValidators = &SqlUserResource{}
 
 func NewSqlUserResource() resource.Resource {
 	return &SqlUserResource{}
@@ -43,7 +47,10 @@ type SqlUserResourceModel struct {
 	ClusterId types.String `tfsdk:"cluster_id"`
 	Username  types.String `tfsdk:"name"`
 	Password  types.String `tfsdk:"password"`
-	Id        types.String `tfsdk:"id"`
+	// PasswordWO is write-only: it is always null in plan and state, and must be read from config.
+	PasswordWO        types.String `tfsdk:"password_wo"`
+	PasswordWOVersion types.Int64  `tfsdk:"password_wo_version"`
+	Id                types.String `tfsdk:"id"`
 }
 
 func (r *SqlUserResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -69,17 +76,71 @@ func (r *SqlUserResource) Schema(ctx context.Context, req resource.SchemaRequest
 				},
 			},
 			"password": schema.StringAttribute{
-				MarkdownDescription: "Password",
+				MarkdownDescription: "Password. The value is stored in Terraform state in cleartext; use `password_wo` to avoid this. Conflicts with `password_wo`.",
 				Required:            false,
+				Optional:            true,
+				Sensitive:           true,
+			},
+			"password_wo": schema.StringAttribute{
+				MarkdownDescription: "Write-only password, never stored in Terraform state. Requires Terraform 1.11 or later. " +
+					"Terraform cannot detect changes to this value, so change `password_wo_version` to apply a new password. " +
+					"Must be set together with `password_wo_version`. Conflicts with `password`.",
+				Optional:  true,
+				Sensitive: true,
+				WriteOnly: true,
+			},
+			"password_wo_version": schema.Int64Attribute{
+				MarkdownDescription: "Version of `password_wo`. Changing this number sets the user's password to the current value of `password_wo`.",
 				Optional:            true,
 			},
 			"id": schema.StringAttribute{
 				Computed: true,
 				Required: false,
 				Optional: false,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 			},
 		},
 	}
+}
+
+func (r *SqlUserResource) ConfigValidators(ctx context.Context) []resource.ConfigValidator {
+	return []resource.ConfigValidator{
+		resourcevalidator.Conflicting(path.MatchRoot("password"), path.MatchRoot("password_wo")),
+		resourcevalidator.Conflicting(path.MatchRoot("password"), path.MatchRoot("password_wo_version")),
+		resourcevalidator.RequiredTogether(path.MatchRoot("password_wo"), path.MatchRoot("password_wo_version")),
+	}
+}
+
+// passwordToSet returns the password that has to be sent to the cluster to get from state to plan,
+// or null if the password does not need to be set. For a new user, state is the zero value.
+func passwordToSet(plan, state SqlUserResourceModel, passwordWO types.String) (types.String, diag.Diagnostics) {
+	var diags diag.Diagnostics
+
+	if !plan.PasswordWOVersion.IsNull() {
+		if plan.PasswordWOVersion.Equal(state.PasswordWOVersion) {
+			return types.StringNull(), diags
+		}
+		// Config validation should already reject this; never record a version whose password was not applied.
+		if passwordWO.IsNull() {
+			diags.AddAttributeError(path.Root("password_wo"), "missing password_wo", "password_wo must not be null when password_wo_version is set")
+		}
+		return passwordWO, diags
+	}
+
+	if !plan.Password.IsNull() {
+		if plan.Password.Equal(state.Password) {
+			return types.StringNull(), diags
+		}
+		return plan.Password, diags
+	}
+
+	// Imported users have an empty password in state.
+	if state.Password.ValueString() != "" || !state.PasswordWOVersion.IsNull() {
+		diags.AddWarning("password not changed", "Removing the password from the configuration does not change or remove the password of the SQL user.")
+	}
+	return types.StringNull(), diags
 }
 
 func (r *SqlUserResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -100,18 +161,28 @@ func (r *SqlUserResource) Configure(ctx context.Context, req resource.ConfigureR
 func (r *SqlUserResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var data SqlUserResourceModel
 
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
+
+	var passwordWO types.String
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("password_wo"), &passwordWO)...)
+
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	password, diags := passwordToSet(data, SqlUserResourceModel{}, passwordWO)
+	resp.Diagnostics.Append(diags...)
 
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
 	_, err := ccloud.SqlConWithTempUser(ctx, r.client, data.ClusterId.ValueString(), "defaultdb", func(db *pgx.ConnPool) (*interface{}, error) {
-		if data.Password.IsNull() {
+		if password.IsNull() {
 			_, err := db.Exec(fmt.Sprintf("CREATE USER %s", pgx.Identifier{data.Username.ValueString()}.Sanitize()))
 			return nil, err
 		} else {
-			_, err := db.Exec(fmt.Sprintf("CREATE USER %s WITH PASSWORD $1", pgx.Identifier{data.Username.ValueString()}.Sanitize()), data.Password.ValueString())
+			_, err := db.Exec(fmt.Sprintf("CREATE USER %s WITH PASSWORD $1", pgx.Identifier{data.Username.ValueString()}.Sanitize()), password.ValueString())
 			return nil, err
 		}
 	})
@@ -159,22 +230,35 @@ func (r *SqlUserResource) Read(ctx context.Context, req resource.ReadRequest, re
 }
 
 func (r *SqlUserResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var data SqlUserResourceModel
+	var data, state SqlUserResourceModel
 
-	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+
+	var passwordWO types.String
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("password_wo"), &passwordWO)...)
 
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	_, err := ccloud.SqlConWithTempUser(ctx, r.client, data.ClusterId.ValueString(), "defaultdb", func(db *pgx.ConnPool) (*interface{}, error) {
-		_, err := db.Exec(fmt.Sprintf("ALTER USER %s WITH PASSWORD $1", pgx.Identifier{data.Username.ValueString()}.Sanitize()), data.Password.ValueString())
-		return nil, err
-	})
+	password, diags := passwordToSet(data, state, passwordWO)
+	resp.Diagnostics.Append(diags...)
 
-	if err != nil {
-		resp.Diagnostics.AddError("error updating user", err.Error())
+	if resp.Diagnostics.HasError() {
 		return
+	}
+
+	if !password.IsNull() {
+		_, err := ccloud.SqlConWithTempUser(ctx, r.client, data.ClusterId.ValueString(), "defaultdb", func(db *pgx.ConnPool) (*interface{}, error) {
+			_, err := db.Exec(fmt.Sprintf("ALTER USER %s WITH PASSWORD $1", pgx.Identifier{data.Username.ValueString()}.Sanitize()), password.ValueString())
+			return nil, err
+		})
+
+		if err != nil {
+			resp.Diagnostics.AddError("error updating user", err.Error())
+			return
+		}
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, data)...)
